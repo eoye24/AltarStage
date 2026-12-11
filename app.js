@@ -70,9 +70,34 @@ function onState(s){if(!s||typeof s!=='object'||!s.session)return;const prev=sta
 function tick(){if(!mainStage)return;const n=now(),fresh=isFresh();const drawState=nativeDisplay&&state&&!String(state.displayStatus||'').includes('confidence monitor open')?{...state,armed:false}:state;mainStage.render(drawState,n,!fresh&&!!state);if(!display&&state){const d=timerDetails(state.timer,state.settings||defaults,n);const read=$('timerread');text(read,d.digits);read.style.color=d.color;text($('timerstatus'),d.label);text($('timerover'),d.expired?'INJURY TIME  '+d.over:'');text($('timermode'),state.timer.status);renderDraft()}if(fresh!==connected){connected=fresh;refreshControls()}if(fresh&&Date.now()-lastPresence>8000){lastPresence=Date.now();presence()}}
 async function cloudWrite(path,value,method='PUT'){const r=await fetch(db+'/'+path+'.json',{method,headers:{'Content-Type':'application/json'},body:method==='DELETE'?undefined:JSON.stringify(value),signal:AbortSignal.timeout(9000),cache:'no-store'});if(!r.ok)throw Error('Firebase HTTP '+r.status);return r}
 function jsonSet(root,path,value){if(!path||path==='/')return value;const keys=path.replace(/^\//,'').split('/');if(!root||typeof root!=='object')root={};let p=root;for(let i=0;i<keys.length-1;i++){const k=keys[i];if(['__proto__','constructor','prototype'].includes(k))return root;if(!p[k]||typeof p[k]!=='object')p[k]={};p=p[k]}const k=keys.at(-1);if(['__proto__','constructor','prototype'].includes(k))return root;if(value===null)delete p[k];else p[k]=value;return root}
-function listenCloud(path,onValue,onConnection){let data=null;const es=new EventSource(db+'/'+path+'.json');const event=(kind,e)=>{try{const x=JSON.parse(e.data);if(kind==='put')data=jsonSet(data,x.path,x.data);else for(const [k,v]of Object.entries(x.data||{}))data=jsonSet(data,x.path.replace(/\/$/,'')+'/'+k,v);onConnection(true);onValue(data)}catch(err){console.warn('Invalid Firebase event',err)}};es.addEventListener('put',e=>event('put',e));es.addEventListener('patch',e=>event('patch',e));for(const type of ['error','cancel','auth_revoked'])es.addEventListener(type,()=>{onConnection(false);if(type!=='error')es.close()});return es}
+function listenCloud(path,onValue,onConnection){let data=null,stopped=false;const es=new EventSource(db+'/'+path+'.json');const event=(kind,e)=>{if(stopped)return;try{const x=JSON.parse(e.data);if(kind==='put')data=jsonSet(data,x.path,x.data);else for(const [k,v]of Object.entries(x.data||{}))data=jsonSet(data,x.path.replace(/\/$/,'')+'/'+k,v);onConnection(true);onValue(data)}catch(err){console.warn('Invalid Firebase event',err)}};es.addEventListener('put',e=>event('put',e));es.addEventListener('patch',e=>event('patch',e));for(const type of ['error','cancel','auth_revoked'])es.addEventListener(type,()=>{onConnection(false);if(type!=='error')es.close()});return {close(){stopped=true;es.close()}}}
 function connectLocal(){const es=new EventSource('/api/events');es.onmessage=e=>{localConnected=true;try{onState(JSON.parse(e.data))}catch(err){console.warn(err)}};es.onerror=()=>{localConnected=false;refreshControls()};window.addEventListener('pagehide',()=>es.close())}
-function connectCloud(){let a=listenCloud(BASE+'/state',onState,v=>{stateConnected=v;refreshControls()}),b=listenCloud(BASE+'/heartbeat',value=>{if(value&&Number.isFinite(value.at)&&value.session){const changed=!hb||hb.at!==value.at||hb.session!==value.session;if(changed){const age=Date.now()-value.at;hasFreshHeartbeat=!!hb&&hb.session===value.session&&hb.at!==value.at||Math.abs(age)<16000;if(hasFreshHeartbeat){offset=value.at-Date.now();hbReceived=Date.now()}else hbReceived=0;hb=value}refreshControls()}else{hb=null;hasFreshHeartbeat=false;refreshControls()}},v=>{heartbeatConnected=v;refreshControls()});window.addEventListener('pagehide',()=>{a.close();b.close();if(state)fetch(db+'/'+BASE+'/presence/'+clientId+'.json',{method:'DELETE',keepalive:true}).catch(()=>{})})}
+function connectCloud(){
+ let streams=[],generation=0,suspended=false,lastAttempt=0,watchdog;
+ function stop(){generation++;streams.forEach(s=>s.close());streams=[];stateConnected=false;heartbeatConnected=false;hasFreshHeartbeat=false;hb=null;hbReceived=0;refreshControls();}
+ function restart(){
+  stop();if(suspended||navigator.onLine===false)return;
+  lastAttempt=Date.now();const run=generation;
+  const valid=fn=>(...args)=>{if(run===generation&&!suspended)fn(...args)};
+  streams=[listenCloud(BASE+'/state',valid(onState),valid(v=>{stateConnected=v;refreshControls()})),
+   listenCloud(BASE+'/heartbeat',valid(value=>{
+    if(value&&Number.isFinite(value.at)&&value.session){
+     const changed=!hb||hb.at!==value.at||hb.session!==value.session;
+     if(changed){const age=Date.now()-value.at;hasFreshHeartbeat=!!hb&&hb.session===value.session&&hb.at!==value.at||Math.abs(age)<16000;
+      if(hasFreshHeartbeat){offset=value.at-Date.now();hbReceived=Date.now()}else hbReceived=0;hb=value;}
+    }else{hb=null;hasFreshHeartbeat=false;hbReceived=0;}
+    refreshControls();tick();
+   }),valid(v=>{heartbeatConnected=v;refreshControls()}))];
+ }
+ // New Firebase streams deliver complete snapshots, so missed updates are recovered.
+ watchdog=setInterval(()=>{if(!suspended&&navigator.onLine!==false&&!isFresh()&&Date.now()-lastAttempt>=20000)restart()},3000);
+ window.addEventListener('offline',stop);
+ window.addEventListener('online',restart);
+ document.addEventListener('visibilitychange',()=>{if(document.visibilityState==='visible')restart()});
+ window.addEventListener('pageshow',e=>{if(e.persisted){suspended=false;restart()}});
+ window.addEventListener('pagehide',()=>{suspended=true;stop();if(state)fetch(db+'/'+BASE+'/presence/'+clientId+'.json',{method:'DELETE',keepalive:true}).catch(()=>{})});
+ restart();
+}
 async function presence(){if(!state)return;const p={id:clientId,kind:display?'display':'remote',session:state.session,at:now()};if(local){if(display)await api('/api/presence',p)}else try{await cloudWrite(BASE+'/presence/'+clientId,{kind:p.kind,at:p.at,session:p.session})}catch{}}
 if(!local){db=validateDb(q.get('db')||getStore('altarstage-db-v1'));if(!db){setupPage();return}setStore('altarstage-db-v1',db);if('serviceWorker'in navigator&&location.protocol==='https:')navigator.serviceWorker.register('./sw.js').catch(e=>console.warn('PWA setup',e))}
 if(display)initDisplay();else{initControl();refreshControls()}if(local)connectLocal();else connectCloud();setInterval(tick,200);tick();
